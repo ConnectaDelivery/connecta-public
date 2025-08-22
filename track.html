@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Connecta Delivery - Tracking</title>
+  <style>
+    :root { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+    body { margin:0; background:#0b1e3a; color:#eaf1ff; }
+    header { padding:18px 20px; background:linear-gradient(135deg,#0f2a55,#16376f); border-bottom:1px solid rgba(255,255,255,.08); }
+    .brand { font-weight:700; letter-spacing:.3px; }
+    main { max-width:920px; margin:24px auto; padding:0 16px; }
+    .card { background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.1); border-radius:16px; padding:18px; box-shadow:0 10px 30px rgba(0,0,0,.25); backdrop-filter: blur(8px); }
+    h1 { font-size:20px; margin:0 0 10px; }
+    .grid { display:grid; gap:12px; grid-template-columns: repeat(2,1fr); }
+    .kv { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.06); border-radius:12px; padding:12px; }
+    .k { opacity:.7; font-size:12px; }
+    .v { font-size:14px; font-weight:600; margin-top:2px; }
+    #map { height: 340px; border-radius:14px; margin-top:14px; display:none; }
+    .muted { opacity:.7; font-size:12px; }
+    .error { color:#ff9b9b; }
+    .ok { color:#9bffc8; }
+    .list { margin-top:10px; max-height:200px; overflow:auto; font-size:12px; background:rgba(0,0,0,.2); padding:10px; border-radius:12px; }
+    a { color:#9bd1ff; text-decoration: none; }
+  </style>
+</head>
+<body>
+<header><div class="brand">⚡ Connecta Delivery · Tracking</div></header>
+<main>
+  <div class="card">
+    <h1 id="title">Cargando…</h1>
+    <div class="grid">
+      <div class="kv"><div class="k">Paquete</div><div class="v" id="pkg"></div></div>
+      <div class="kv"><div class="k">Estado</div><div class="v" id="status"></div></div>
+      <div class="kv"><div class="k">Conductor</div><div class="v" id="driver"></div></div>
+      <div class="kv"><div class="k">Última actualización</div><div class="v" id="updated"></div></div>
+    </div>
+    <div id="map"></div>
+    <div class="list" id="points"></div>
+    <div id="msg" class="muted" style="margin-top:10px;"></div>
+  </div>
+</main>
+
+<script>
+const BACKEND = "https://connecta-backend-production.up.railway.app"; // usa Railway prod
+const MAPBOX_TOKEN = ""; // si luego me lo pasas, lo activamos
+
+const qs = new URLSearchParams(location.search);
+const packageId = qs.get("id") || qs.get("packageId");
+const code = qs.get("code") || "";
+
+const $ = id => document.getElementById(id);
+const fmt = s => s ?? "—";
+
+function setInfo(data) {
+  $("title").textContent = `Tracking paquete #${packageId}`;
+  $("pkg").textContent = packageId || "—";
+  $("status").textContent = fmt(data.status);
+  $("driver").textContent = data.driver_name ? `${data.driver_name} (#${data.driver_id||""})` : (data.driver_id ? `#${data.driver_id}` : "—");
+  $("updated").textContent = data.updated_at ? new Date(data.updated_at).toLocaleString() : "—";
+
+  const pts = (data.points||[]).slice(0,50);
+  $("points").innerHTML = pts.length
+    ? pts.map(p=>`• [${p.created_at}] ${p.latitude}, ${p.longitude} ${p.status?("("+p.status+")"):""}`).join("<br>")
+    : "Sin ubicaciones aún.";
+
+  if (MAPBOX_TOKEN && pts.length) {
+    // carga Mapbox si hay token
+    const s1 = document.createElement("link");
+    s1.rel="stylesheet"; s1.href="https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.css";
+    document.head.appendChild(s1);
+    const s2 = document.createElement("script");
+    s2.src="https://api.mapbox.com/mapbox-gl-js/v2.15.0/mapbox-gl.js";
+    s2.onload=()=>drawMap(pts);
+    document.body.appendChild(s2);
+  }
+}
+function drawMap(pts){
+  const mapDiv = $("map"); mapDiv.style.display="block";
+  const last = pts[0];
+  mapboxgl.accessToken = MAPBOX_TOKEN;
+  const map = new mapboxgl.Map({
+    container: 'map',
+    style: 'mapbox://styles/mapbox/streets-v12',
+    center: [Number(last.longitude), Number(last.latitude)],
+    zoom: 12
+  });
+  pts.forEach(p=>{
+    new mapboxgl.Marker().setLngLat([Number(p.longitude), Number(p.latitude)]).addTo(map);
+  });
+}
+
+async function fetchJSON(url){
+  const r = await fetch(url, { headers: { 'Content-Type':'application/json' }});
+  if (!r.ok) throw new Error(r.status+" "+r.statusText);
+  return r.json();
+}
+
+// intenta varios endpoints públicos posibles sin romper
+async function load(){
+  if(!packageId){
+    $("msg").innerHTML = '<span class="error">Falta ?id=PACKAGE_ID en la URL.</span>';
+    return;
+  }
+  $("title").textContent = "Conectando…";
+  $("msg").textContent = "Consultando estado…";
+
+  const tries = [
+    `${BACKEND}/api/public/track/${packageId}${code ? `?code=${encodeURIComponent(code)}`:""}`,
+    `${BACKEND}/api/public/package/${packageId}`,
+    `${BACKEND}/api/dashboard/tracking/recent?limit=20` // fallback: muestra últimos pings globales
+  ];
+
+  for (let i=0;i<tries.length;i++){
+    try {
+      const data = await fetchJSON(tries[i]);
+      // normalizamos estructura esperada
+      let normalized = {};
+      if (data && data.package){
+        normalized = {
+          status: data.package.status,
+          driver_id: data.package.driver_id,
+          driver_name: data.package.driver_name || null,
+          updated_at: data.package.updated_at || data.package.created_at,
+          points: data.points || []
+        };
+      } else if (Array.isArray(data)) {
+        normalized = {
+          status: "on_route",
+          driver_id: data[0]?.driver_id || null,
+          updated_at: data[0]?.created_at || null,
+          points: data
+        };
+      } else {
+        normalized = data;
+      }
+      setInfo(normalized);
+      $("msg").innerHTML = '<span class="ok">OK</span> · Fuente: '+tries[i];
+      return;
+    } catch(e) {
+      // continúa
+    }
+  }
+  $("msg").innerHTML = '<span class="error">No se pudo obtener el tracking. Verifica el ID o intenta más tarde.</span>';
+}
+load();
+</script>
+</body>
+</html>
